@@ -224,6 +224,7 @@ class MainWindow(QMainWindow):
         self._syncing: set[str] = set()
         self._recently_downloaded: set[str] = set()
         self._recently_uploaded: set[str] = set()
+        self._recently_local_renamed: set[str] = set()  # подавление watcher-эхо после нашего rename
         # Файлы, изменённые локально во время upload — на повторную выгрузку
         # без ложного конфликта (см. _requeue_dirty_uploads)
         self._dirty_uploads: set[str] = set()
@@ -1960,6 +1961,15 @@ class MainWindow(QMainWindow):
 
     # ── Tray ──────────────────────────────────────────────
 
+    def _tray_can_show(self) -> bool:
+        """Показывать трей только в реальном GUI-сеансе (не в offscreen-тестах)."""
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+            return False
+        try:
+            return bool(QSystemTrayIcon.isSystemTrayAvailable())
+        except Exception:
+            return False
+
     def _init_tray(self):
         self._tray = QSystemTrayIcon(self)
         # _update_app_icons → _refresh_app_status ставит тултип с именем,
@@ -1999,7 +2009,8 @@ class MainWindow(QMainWindow):
         self._tray.setContextMenu(self._tray_menu)
         self._tray.activated.connect(self._tray_activated)
         self._tray.messageClicked.connect(self._on_tray_message_clicked)
-        self._tray.show()
+        if self._tray_can_show():
+            self._tray.show()
 
     # ── Иконки окна и трея ────────────────────────────
 
@@ -2290,10 +2301,10 @@ class MainWindow(QMainWindow):
         if info is None:
             if not auto:
                 self._tray_show()
-                self._tray.showMessage(
+                self._notify(
                     "Обновлений нет",
                     "Установлена последняя версия.",
-                    QSystemTrayIcon.Information, 5000)
+                    QSystemTrayIcon.Information)
             return
         self._pending_update = info
         # Бесшумный режим (ЯД 3.0): сразу качаем, без диалога и уведомлений
@@ -2309,11 +2320,11 @@ class MainWindow(QMainWindow):
         if self._update_offered:
             return
         self._update_offered = True
-        self._tray.showMessage(
+        self._notify(
             "Доступно обновление",
             f"{APP_NAME} {info.version}. Нажмите, чтобы обновить "
             f"(займёт меньше минуты).",
-            QSystemTrayIcon.Information, 15000)
+            QSystemTrayIcon.Information)
         logger.info("Update available: %s", info.version)
 
     def _auto_install_update(self, info):
@@ -2325,13 +2336,10 @@ class MainWindow(QMainWindow):
         logger.info("Auto-update: downloading %s in background", info.version)
         if self._update_download is not None:
             return  # скачивание уже идёт — второй поток писал бы в тот же файл
-        try:
-            self._tray.showMessage(
-                "Обновление",
-                f"Скачивание обновления {info.version}…",
-                QSystemTrayIcon.Information, 5000)
-        except Exception:
-            pass  # трей недоступен — не критично
+        self._notify(
+            "Обновление",
+            f"Скачивание обновления {info.version}…",
+            QSystemTrayIcon.Information)
         self._update_download = updater.UpdateDownloadThread(info, parent=self)
         self._update_download.finished.connect(self._on_auto_update_downloaded)
         self._update_download.finished.connect(
@@ -2344,13 +2352,10 @@ class MainWindow(QMainWindow):
             logger.warning("Auto-update download failed: %s", error)
             return
         self._pending_update_path = path
-        try:
-            self._tray.showMessage(
-                "Обновление готово",
-                "Будет применено при следующем перезапуске.",
-                QSystemTrayIcon.Information, 8000)
-        except Exception:
-            pass
+        self._notify(
+            "Обновление готово",
+            "Будет применено при следующем перезапуске.",
+            QSystemTrayIcon.Information)
         logger.info("Auto-update: downloaded %s", path)
 
     def _maybe_apply_pending_update(self):
@@ -3093,8 +3098,31 @@ class MainWindow(QMainWindow):
             self._update_toolbar_buttons()
             logger.info("Local file deleted, set cloud_only: %s", cloud_path)
 
+    def _norm_local(self, local_path: str) -> str:
+        return os.path.normcase(os.path.abspath(local_path))
+
+    def _suppress_local_rename_echo(self, *paths: str, seconds: float = 5.0) -> None:
+        for p in paths:
+            if p:
+                self._recently_local_renamed.add(self._norm_local(p))
+
+        def _clear():
+            for p in paths:
+                if p:
+                    self._recently_local_renamed.discard(self._norm_local(p))
+
+        QTimer.singleShot(int(seconds * 1000), _clear)
+
+    def _is_recent_local_rename(self, *paths: str) -> bool:
+        for p in paths:
+            if p and self._norm_local(p) in self._recently_local_renamed:
+                return True
+        return False
+
     def _handle_file_moved(self, src_path: str, dst_path: str):
         """Локальный файл переименован/перемещён."""
+        if self._is_recent_local_rename(src_path, dst_path):
+            return  # эхо нашего собственного rename (мы уже обновили БД/API)
         old_rec = self._db.get_by_local_path(src_path)
         if not old_rec:
             # Старый файл не отслеживался — может быть, новый появился
@@ -3561,9 +3589,15 @@ class MainWindow(QMainWindow):
 
     def _notify(self, title: str, body: str,
                 icon=QSystemTrayIcon.Information) -> None:
-        """Показать уведомление Windows в трее (если трей есть)."""
+        """Показать уведомление Windows в трее (если трей есть и видим)."""
         tray = getattr(self, "_tray", None)
         if tray is None or not body:
+            return
+        # Не спамить уведомлениями, когда трей не показан (offscreen/тесты).
+        try:
+            if not tray.isVisible():
+                return
+        except Exception:
             return
         try:
             show = getattr(tray, "showMessage", None)
@@ -3810,13 +3844,10 @@ class MainWindow(QMainWindow):
         """Нейтральная подсказка про VPN — одна за сессию."""
         self._vpn_hint_shown = True
         logger.warning("Net heal: blocks persist — suggesting VPN")
-        try:
-            self._tray.showMessage(
-                "Ограничение сети",
-                "Доступ к Яндекс.Диску ограничен сетью. Попробуйте VPN.",
-                QSystemTrayIcon.Information, 8000)
-        except Exception:
-            pass  # трей недоступен — не критично
+        self._notify(
+            "Ограничение сети",
+            "Доступ к Яндекс.Диску ограничен сетью. Попробуйте VPN.",
+            QSystemTrayIcon.Information)
 
     def _refresh_folder_view(self):
         """Обновить текущий вид из БД — пересчитать статусы папок.
@@ -5817,6 +5848,7 @@ class MainWindow(QMainWindow):
                     os.makedirs(os.path.dirname(new_local), exist_ok=True)
                     if os.path.exists(new_local):
                         os.remove(new_local)
+                    self._suppress_local_rename_echo(old_local, new_local)
                     os.rename(old_local, new_local)
 
                     logger.info("Local renamed: %s → %s",
@@ -6438,11 +6470,11 @@ class MainWindow(QMainWindow):
         # Уведомление при первом сворачивании
         if self._first_close_hint:
             self._first_close_hint = False
-            self._tray.showMessage(
+            self._notify(
                 APP_NAME,
                 "Окно свёрнуто в трей.\n"
                 "Нажмите на значок программы, чтобы открыть его снова.",
-                QSystemTrayIcon.Information, 5000)
+                QSystemTrayIcon.Information)
 
     def _delayed_close(self):
         """Остановить потоки, сохранить настройки, закрыть БД — после скрытия окна."""

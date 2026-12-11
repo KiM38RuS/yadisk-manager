@@ -44,7 +44,8 @@ class _DebouncedHandler(FileSystemEventHandler):
 
     def _is_temp(self, path: str) -> bool:
         name = os.path.basename(path)
-        return name.startswith(".") or name.startswith("~") or name.endswith(".tmp")
+        return (name.startswith(".") or name.startswith("~")
+                or name.endswith("~") or name.endswith(".tmp"))
 
     def on_modified(self, event: FileModifiedEvent):
         if event.is_directory or self._is_temp(event.src_path):

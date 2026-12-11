@@ -391,8 +391,8 @@ class YaDiskAPI:
 
     # ── операции с файлами ───────────────────────────────
 
-    def delete(self, path: str, permanently: bool = False) -> None:
-        """Удалить файл или папку."""
+    def delete(self, path: str, permanently: bool = True) -> None:
+        """Удалить файл или папку (по умолчанию — навсегда, без Корзины)."""
         self._request(
             "DELETE",
             f"/resources?path={quote(path, safe='')}"

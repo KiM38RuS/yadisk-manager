@@ -280,8 +280,8 @@ def set_update_beta_enabled(v: bool) -> None:
 
 
 def get_auto_update_enabled() -> bool:
-    """Бесшумные обновления (как Яндекс Диск 3.0). По умолчанию выкл."""
-    return load_config().get("auto_update_enabled", False)
+    """Бесшумные обновления (как Яндекс Диск 3.0). По умолчанию вкл."""
+    return load_config().get("auto_update_enabled", True)
 
 
 def set_auto_update_enabled(v: bool) -> None:
