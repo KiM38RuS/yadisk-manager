@@ -4,21 +4,70 @@ AuthDialog, SettingsDialog — диалоги авторизации и наст
 
 import logging
 import os
+import time
+from datetime import datetime
 
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QTextBrowser, QMessageBox, QCheckBox,
     QGroupBox, QFormLayout, QDialogButtonBox, QComboBox,
-    QFileDialog, QProgressBar,
+    QFileDialog, QProgressBar, QTableWidget, QTableWidgetItem,
+    QAbstractItemView, QHeaderView, QTabWidget, QWidget,
 )
 from PySide6.QtCore import Qt, QTimer
 
 import db
 import disk_api
 import updater
-from ui_shared import _cache_dir, _autorun_is_enabled, _autorun_set, _svg_icon
+from _version import VERSION
+from ui_shared import (
+    _cache_dir, _autorun_is_enabled, _autorun_set, _svg_icon, _human_size,
+)
 
 logger = logging.getLogger("ui.dialogs")
+
+_UPDATE_AVAILABLE_STYLE = "color: #2e9d4f; font-weight: bold;"
+
+
+def _plural_ru(n: int, one: str, few: str, many: str) -> str:
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return few
+    return many
+
+
+def format_relative_time(ts: float, now: float | None = None) -> str:
+    """«5 минут назад», «вчера», дата для событий старше 7 дней."""
+    if now is None:
+        now = time.time()
+    age = max(0.0, float(now) - float(ts))
+    if age < 60:
+        return "только что"
+    minutes = int(age // 60)
+    if minutes < 60:
+        return f"{minutes} {_plural_ru(minutes, 'минуту', 'минуты', 'минут')} назад"
+    hours = int(age // 3600)
+    if hours < 24:
+        return f"{hours} {_plural_ru(hours, 'час', 'часа', 'часов')} назад"
+    days = int(age // 86400)
+    if days == 1:
+        return "вчера"
+    if days <= 7:
+        return f"{days} {_plural_ru(days, 'день', 'дня', 'дней')} назад"
+    return datetime.fromtimestamp(float(ts)).strftime("%d.%m.%Y")
+
+
+def format_last_update_check(record: dict | None,
+                             now: float | None = None) -> str:
+    """Текст последней проверки обновлений (успех/ошибка/не было)."""
+    if not record:
+        return "Проверка обновлений ещё не выполнялась"
+    rel = format_relative_time(record["at"], now=now)
+    if record.get("ok"):
+        return f"Проверено {rel}"
+    return f"Не удалось проверить {rel}"
 
 
 class AuthDialog(QDialog):
@@ -100,22 +149,32 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self._on_cache_changed = on_cache_changed
         self._old_cache = _cache_dir()
+        self._closing = False
+        self._update_check_thread = None
+        self.update_requested_info = None
+        pending = getattr(parent, "_pending_update", None) if parent is not None else None
+        self._available_update = pending
+
         self.setWindowTitle("Настройки")
-        self.setMinimumSize(400, 250)
+        self.setMinimumSize(520, 360)
 
         layout = QVBoxLayout(self)
+        self._tabs = QTabWidget(self)
+        layout.addWidget(self._tabs, 1)
 
-        # Автозапуск
-        grp = QGroupBox("Запуск", self)
-        frm = QFormLayout(grp)
+        # ── Вкладка «Общие» ────────────────────────────────
+        tab_general = QWidget(self)
+        lay_general = QVBoxLayout(tab_general)
+
+        grp_run = QGroupBox("Запуск", tab_general)
+        frm_run = QFormLayout(grp_run)
         self._chk_autorun = QCheckBox("Автозапуск при старте Windows")
         self._chk_autorun.setChecked(_autorun_is_enabled())
-        frm.addRow(self._chk_autorun)
-        layout.addWidget(grp)
+        frm_run.addRow(self._chk_autorun)
+        lay_general.addWidget(grp_run)
 
-        # Внешний вид
-        grp3 = QGroupBox("Внешний вид", self)
-        frm3 = QFormLayout(grp3)
+        grp_look = QGroupBox("Внешний вид", tab_general)
+        frm_look = QFormLayout(grp_look)
         self._theme_combo = QComboBox()
         self._theme_combo.addItem("Системная", "system")
         self._theme_combo.addItem("Светлая", "light")
@@ -124,32 +183,29 @@ class SettingsDialog(QDialog):
         idx = self._theme_combo.findData(current)
         if idx >= 0:
             self._theme_combo.setCurrentIndex(idx)
-        frm3.addRow('Тема оформления:', self._theme_combo)
+        frm_look.addRow("Тема оформления:", self._theme_combo)
         # Live-переключение темы при выборе в комбобоксе
         self._theme_combo.currentIndexChanged.connect(self._on_theme_changed)
-        self._chk_save_geo = QCheckBox('Сохранять положение окна')
+        self._chk_save_geo = QCheckBox("Сохранять положение окна")
         self._chk_save_geo.setChecked(db.get_save_window_geometry())
-        frm3.addRow(self._chk_save_geo)
-        layout.addWidget(grp3)
+        frm_look.addRow(self._chk_save_geo)
+        lay_general.addWidget(grp_look)
+        lay_general.addStretch(1)
+        self._tabs.addTab(tab_general, "Общие")
 
-        # Расположение файлов
-        grp2 = QGroupBox("Расположение файлов", self)
-        frm2 = QFormLayout(grp2)
+        # ── Вкладка «Файлы и кеш» ──────────────────────────
+        tab_files = QWidget(self)
+        lay_files = QVBoxLayout(tab_files)
+        grp_files = QGroupBox("Расположение файлов", tab_files)
+        frm_files = QFormLayout(grp_files)
 
         cache_layout = QHBoxLayout()
         self._cache_edit = QLineEdit(_cache_dir())
         browse_btn = QPushButton("Обзор…")
         cache_layout.addWidget(self._cache_edit, 1)
         cache_layout.addWidget(browse_btn)
-        frm2.addRow("Папка кеша:", cache_layout)
+        frm_files.addRow("Папка кеша:", cache_layout)
 
-        frm2.addRow("База данных:", QLabel(db.DB_PATH))
-        frm2.addRow("Конфиг:", QLabel(db.CONFIG_PATH))
-        layout.addWidget(grp2)
-
-        # Расширенное
-        grp4 = QGroupBox("Расширенное", self)
-        frm4 = QFormLayout(grp4)
         self._chk_zip = QCheckBox(
             "Показывать «Скачать как ZIP» в контекстном меню папок")
         self._chk_zip.setChecked(db.get_zip_download_enabled())
@@ -157,40 +213,86 @@ class SettingsDialog(QDialog):
             "Добавляет пункт «Скачать как ZIP» в контекстное меню папок.\n"
             "Архив скачивается в выбранную вами папку на ПК,\n"
             "не затрагивая кеш и базу данных.")
-        frm4.addRow(self._chk_zip)
-        self._chk_log_startup = QCheckBox(
-            "Показывать окно лога при запуске")
-        self._chk_log_startup.setChecked(db.get_show_log_on_startup())
-        frm4.addRow(self._chk_log_startup)
+        frm_files.addRow(self._chk_zip)
+
+        frm_files.addRow("База данных:", QLabel(db.DB_PATH))
+        frm_files.addRow("Конфиг:", QLabel(db.CONFIG_PATH))
+        lay_files.addWidget(grp_files)
+        lay_files.addStretch(1)
+        self._tabs.addTab(tab_files, "Файлы и кеш")
+
+        # ── Вкладка «Обновления» ───────────────────────────
+        tab_updates = QWidget(self)
+        lay_updates = QVBoxLayout(tab_updates)
+
+        version_row = QHBoxLayout()
+        self._lbl_version = QLabel(f"Версия {VERSION}", tab_updates)
+        ver_font = self._lbl_version.font()
+        ver_font.setBold(True)
+        self._lbl_version.setFont(ver_font)
+        self._lbl_update_status = QLabel(tab_updates)
+        self._lbl_update_status.setStyleSheet(_UPDATE_AVAILABLE_STYLE)
+        self._lbl_update_status.setVisible(False)
+        version_row.addWidget(self._lbl_version)
+        version_row.addWidget(self._lbl_update_status)
+        version_row.addStretch(1)
+        lay_updates.addLayout(version_row)
+
+        check_row = QHBoxLayout()
+        self._lbl_last_check = QLabel(tab_updates)
+        self._lbl_last_check.setWordWrap(True)
+        check_row.addWidget(self._lbl_last_check, 1)
+        self._btn_check_updates = QPushButton("Проверить обновления", tab_updates)
+        self._btn_check_updates.clicked.connect(self._on_update_action_clicked)
+        check_row.addWidget(self._btn_check_updates)
+        lay_updates.addLayout(check_row)
+        lay_updates.addSpacing(8)
+
         self._chk_updates = QCheckBox(
-            "Проверять обновления автоматически")
+            "Проверять обновления автоматически", tab_updates)
         self._chk_updates.setChecked(db.get_check_updates_enabled())
         self._chk_updates.setToolTip(
             "При наличии новой версии на GitHub появится уведомление\n"
-            "в трее — обновление займёт меньше минуты.")
-        frm4.addRow(self._chk_updates)
-        self._chk_beta = QCheckBox("Обновляться до бета-версий")
+            "в трее — обновление займёт меньше минуты.\n"
+            "Снятие отключает все фоновые проверки.")
+        lay_updates.addWidget(self._chk_updates)
+
+        self._chk_beta = QCheckBox("Обновляться до бета-версий", tab_updates)
         self._chk_beta.setChecked(db.get_update_beta_enabled())
         self._chk_beta.setToolTip(
             "Проверять и предлагать pre-release версии с GitHub.\n"
-            "По умолчанию выключено — предлагаются только\n"
-            "стабильные релизы.")
-        frm4.addRow(self._chk_beta)
-        self._chk_auto = QCheckBox("Обновляться автоматически")
+            "По умолчанию включено — все релизы выходят как pre-release.")
+        lay_updates.addWidget(self._chk_beta)
+
+        self._chk_auto = QCheckBox("Обновляться автоматически", tab_updates)
         self._chk_auto.setChecked(db.get_auto_update_enabled())
         self._chk_auto.setToolTip(
             "Обновления скачиваются и применяются в фоне, без вопросов,\n"
             "как в Яндекс Диск 3.0. Новое обновление применится\n"
             "при следующем перезапуске программы.")
-        frm4.addRow(self._chk_auto)
+        lay_updates.addWidget(self._chk_auto)
+        lay_updates.addStretch(1)
+        self._tabs.addTab(tab_updates, "Обновления")
+
+        # ── Вкладка «Дополнительно» ────────────────────────
+        tab_extra = QWidget(self)
+        lay_extra = QVBoxLayout(tab_extra)
+        grp_extra = QGroupBox("Дополнительные параметры", tab_extra)
+        frm_extra = QFormLayout(grp_extra)
+        self._chk_log_startup = QCheckBox(
+            "Показывать окно лога при запуске")
+        self._chk_log_startup.setChecked(db.get_show_log_on_startup())
+        frm_extra.addRow(self._chk_log_startup)
         self._chk_net_heal = QCheckBox("Обход DNS-блокировок (DoH)")
         self._chk_net_heal.setChecked(bool(db.get_net_heal_enabled()))
         self._chk_net_heal.setToolTip(
             "Если DNS вашей сети блокирует Яндекс.Диск, имена будут\n"
             "резолвиться через DNS-over-HTTPS (Cloudflare/Google).\n"
             "Работает без админ-прав и не меняет системные настройки.")
-        frm4.addRow(self._chk_net_heal)
-        layout.addWidget(grp4)
+        frm_extra.addRow(self._chk_net_heal)
+        lay_extra.addWidget(grp_extra)
+        lay_extra.addStretch(1)
+        self._tabs.addTab(tab_extra, "Дополнительно")
 
         layout.addStretch()
 
@@ -202,6 +304,105 @@ class SettingsDialog(QDialog):
 
         # Сигнал для кнопки обзора
         browse_btn.clicked.connect(self._browse_cache)
+
+        # Мастер-переключатель фоновых проверок
+        self._chk_updates.toggled.connect(self._sync_update_dependents)
+        self._sync_update_dependents()
+
+        # Обновление относительного времени, пока окно открыто
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setInterval(60_000)
+        self._refresh_timer.timeout.connect(self._refresh_last_check_label)
+
+        self._refresh_last_check_label()
+        self._refresh_update_available()
+
+    def _sync_update_dependents(self):
+        """Мастер-флажок гасит зависимые, но не сбрасывает их значения."""
+        enabled = self._chk_updates.isChecked()
+        self._chk_beta.setEnabled(enabled)
+        self._chk_auto.setEnabled(enabled)
+
+    def _refresh_last_check_label(self):
+        if self._update_check_thread is not None:
+            return
+        self._lbl_last_check.setText(
+            format_last_update_check(db.get_last_update_check()))
+
+    def _refresh_update_available(self):
+        """Показать известное обновление или «Обновлений нет»."""
+        if self._available_update is not None:
+            self._lbl_update_status.setText(
+                f"Доступно обновление {self._available_update.version}")
+            self._lbl_update_status.setStyleSheet(_UPDATE_AVAILABLE_STYLE)
+            self._lbl_update_status.setVisible(True)
+            self._btn_check_updates.setText("Обновить")
+            return
+        self._lbl_update_status.setStyleSheet("")
+        rec = db.get_last_update_check()
+        if rec and rec.get("ok"):
+            self._lbl_update_status.setText("Обновлений нет")
+            self._lbl_update_status.setVisible(True)
+        else:
+            self._lbl_update_status.setText("")
+            self._lbl_update_status.setVisible(False)
+        self._btn_check_updates.setText("Проверить обновления")
+
+    def _on_update_action_clicked(self):
+        if self._available_update is not None:
+            # «Обновить»: сохраняем все настройки как OK и передаём сигнал
+            # главному окну (оно откроет UpdateDialog и запустит скачивание).
+            self.update_requested_info = self._available_update
+            self._save()
+            return
+        self._start_update_check()
+
+    def _start_update_check(self):
+        if self._update_check_thread is not None:
+            return
+        if not updater.UPDATE_REPO:
+            self._lbl_last_check.setText(
+                "Проверка обновлений не настроена")
+            return
+        self._btn_check_updates.setEnabled(False)
+        self._btn_check_updates.setText("Проверка…")
+        self._lbl_last_check.setText("Проверка обновлений…")
+        self._lbl_last_check.setToolTip("")
+        thread_parent = self.parent()
+        if thread_parent is None:
+            thread_parent = self
+        thread = updater.UpdateCheckThread(
+            updater.UPDATE_REPO, VERSION,
+            include_prerelease=self._chk_beta.isChecked(),
+            parent=thread_parent)
+        # Запись в config.json — даже если диалог закроют до окончания проверки
+        thread.finished.connect(
+            lambda _info, _err: db.set_last_update_check(
+                time.time(), not bool(_err)))
+        thread.finished.connect(self._on_check_finished)
+        thread.finished.connect(thread.deleteLater)
+        self._update_check_thread = thread
+        thread.start()
+
+    def _on_check_finished(self, info, error):
+        self._update_check_thread = None
+        db.set_last_update_check(time.time(), not bool(error))
+        self._btn_check_updates.setEnabled(True)
+        if error:
+            logger.warning("Settings update check error: %s", error)
+            self._lbl_last_check.setToolTip(str(error))
+        else:
+            self._lbl_last_check.setToolTip("")
+            if info is not None:
+                self._available_update = info
+                # Запомнить найденное обновление в главном окне, чтобы при
+                # повторном открытии настроек сразу показывались надпись и
+                # «Обновить» (без уведомления трея).
+                parent = self.parent()
+                if parent is not None and hasattr(parent, "_pending_update"):
+                    parent._pending_update = info
+        self._refresh_update_available()
+        self._refresh_last_check_label()
 
     def _browse_cache(self):
         chosen = QFileDialog.getExistingDirectory(
@@ -236,36 +437,64 @@ class SettingsDialog(QDialog):
         if parent and hasattr(parent, '_apply_theme'):
             QTimer.singleShot(0, parent._apply_theme)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._refresh_last_check_label()
+        self._refresh_timer.start()
+
+    def hideEvent(self, event):
+        self._refresh_timer.stop()
+        super().hideEvent(event)
+
     def accept(self):
         """Помечаем диалог как закрывающийся ДО accept(), чтобы любой
         отложенный singleShot(0, _apply_theme) из _on_theme_changed
         не выполнился во время уничтожения виджетов диалога.
         """
+        was_closing = self._closing
         self._closing = True
+        try:
+            self._refresh_timer.stop()
+        except (AttributeError, RuntimeError):
+            pass
         # Отключаем сигнал комбобокса, чтобы PaletteChange/SetStyleSheet
         # при apply не вызвал повторный currentIndexChanged на закрытом
         # диалоге (см. STATUS_HEAP_CORRUPTION в логе).
-        try:
-            self._theme_combo.currentIndexChanged.disconnect()
-        except (RuntimeError, TypeError):
-            pass
+        if not was_closing:
+            try:
+                self._theme_combo.currentIndexChanged.disconnect()
+            except (RuntimeError, TypeError):
+                pass
         super().accept()
 
     def reject(self):
+        was_closing = self._closing
         self._closing = True
         try:
-            self._theme_combo.currentIndexChanged.disconnect()
-        except (RuntimeError, TypeError):
+            self._refresh_timer.stop()
+        except (AttributeError, RuntimeError):
             pass
+        if not was_closing:
+            try:
+                self._theme_combo.currentIndexChanged.disconnect()
+            except (RuntimeError, TypeError):
+                pass
         super().reject()
 
     def closeEvent(self, event):
+        was_closing = self._closing
         self._closing = True
         try:
-            self._theme_combo.currentIndexChanged.disconnect()
-        except (RuntimeError, TypeError):
+            self._refresh_timer.stop()
+        except (AttributeError, RuntimeError):
             pass
+        if not was_closing:
+            try:
+                self._theme_combo.currentIndexChanged.disconnect()
+            except (RuntimeError, TypeError):
+                pass
         super().closeEvent(event)
+
     def _save(self):
         _autorun_set(self._chk_autorun.isChecked())
         new_cache = self._cache_edit.text().strip()
@@ -284,7 +513,7 @@ class SettingsDialog(QDialog):
         db.set_show_log_on_startup(self._chk_log_startup.isChecked())
         # Сохранить настройку авто-проверки обновлений
         db.set_check_updates_enabled(self._chk_updates.isChecked())
-        # Сохранить настройку бета-версий
+        # Сохранить настройку бета-версий (даже если флажок неактивен)
         db.set_update_beta_enabled(self._chk_beta.isChecked())
         # Сохранить настройку бесшумных обновлений
         db.set_auto_update_enabled(self._chk_auto.isChecked())
@@ -361,6 +590,10 @@ class UpdateDialog(QDialog):
         btns.addWidget(self._btn_later)
         layout.addLayout(btns)
 
+    def start_download(self):
+        """Публичный запуск скачивания (например, из настроек сразу после OK)."""
+        self._start_download()
+
     # ── Скачивание ────────────────────────────────────────
 
     def _start_download(self):
@@ -417,3 +650,129 @@ class UpdateDialog(QDialog):
         # Останавливаем Qt-приложение: bat переименует exe и запустит новый
         from PySide6.QtWidgets import QApplication
         QApplication.instance().quit()
+
+
+class ConflictListDialog(QDialog):
+    """Список отложенных конфликтов с массовым разрешением.
+
+    Пользователь выделяет одну или несколько строк (Ctrl+A / «Выделить все»)
+    и выбирает действие:
+      * «Перезаписать облако» — оставить локальные версии;
+      * «Скачать из облака» — заменить локальные версии облачными;
+      * «Сохранить оба» — локальная версия копируется в облако под именем
+        «<имя> (локальная копия <дата-время>)<ext>», а исходный путь
+        получает облачную версию. Обе версии остаются и локально, и в облаке.
+    """
+
+    CHOICE_LOCAL = "local"
+    CHOICE_CLOUD = "cloud"
+    CHOICE_BOTH = "both"
+
+    def __init__(self, conflicts: list[dict], parent=None):
+        super().__init__(parent)
+        self._conflicts = list(conflicts)
+        self.choice = None
+        self.selected_paths: list[str] = []
+
+        self.setWindowTitle("Конфликты синхронизации")
+        self.setMinimumSize(760, 320)
+        self.setWindowModality(Qt.WindowModal)
+
+        layout = QVBoxLayout(self)
+        hint = QLabel(
+            "Выберите конфликты (можно несколько) и действие для них. "
+            "«Сохранить оба» оставит локальную копию в облаке рядом с "
+            "исходным файлом, а исходный путь получит облачную версию.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.table = QTableWidget(len(self._conflicts), 4, self)
+        self.table.setHorizontalHeaderLabels(
+            ["Файл", "Локально", "Облако", "MD5"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in (1, 2, 3):
+            header.setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        self._fill_table()
+        layout.addWidget(self.table, 1)
+
+        select_row = QHBoxLayout()
+        select_all = QPushButton("Выделить все", self)
+        select_all.clicked.connect(self.table.selectAll)
+        clear_sel = QPushButton("Снять выделение", self)
+        clear_sel.clicked.connect(self.table.clearSelection)
+        select_row.addWidget(select_all)
+        select_row.addWidget(clear_sel)
+        select_row.addStretch(1)
+        layout.addLayout(select_row)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        btn_local = QPushButton("Перезаписать облако", self)
+        btn_local.setToolTip("Оставить локальные версии и выгрузить их в облако")
+        btn_local.clicked.connect(lambda: self._choose(self.CHOICE_LOCAL))
+        btn_cloud = QPushButton("Скачать из облака", self)
+        btn_cloud.setToolTip("Заменить локальные версии облачными")
+        btn_cloud.clicked.connect(lambda: self._choose(self.CHOICE_CLOUD))
+        btn_both = QPushButton("Сохранить оба", self)
+        btn_both.setToolTip(
+            "Локальную версию выгрузить рядом как «(локальная копия)», "
+            "а исходный файл заменить облачной версией")
+        btn_both.clicked.connect(lambda: self._choose(self.CHOICE_BOTH))
+        btn_cancel = QPushButton("Отмена", self)
+        btn_cancel.clicked.connect(self.reject)
+        for btn in (btn_local, btn_cloud, btn_both, btn_cancel):
+            buttons.addWidget(btn)
+        layout.addLayout(buttons)
+
+    def _fill_table(self) -> None:
+        for row, conflict in enumerate(self._conflicts):
+            cloud_path = conflict.get("cloud_path", "")
+            local_path = conflict.get("local_path", "")
+            try:
+                st = os.stat(local_path)
+                local_text = (f"{_human_size(st.st_size)}, "
+                              f"{datetime.fromtimestamp(st.st_mtime):%d.%m.%Y %H:%M}")
+            except OSError:
+                local_text = "—"
+            cloud_text = _human_size(conflict.get("cloud_size", 0))
+            cloud_time = self._format_cloud_time(
+                conflict.get("cloud_modified", ""))
+            if cloud_time:
+                cloud_text += f", {cloud_time}"
+            local_md5 = (conflict.get("local_md5") or "")[:8] or "—"
+            cloud_md5 = (conflict.get("cloud_md5") or "")[:8] or "—"
+            values = [cloud_path, local_text, cloud_text,
+                      f"{local_md5} / {cloud_md5}"]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(value)
+                self.table.setItem(row, col, item)
+
+    @staticmethod
+    def _format_cloud_time(value: str) -> str:
+        if not value:
+            return ""
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return dt.strftime("%d.%m.%Y %H:%M")
+        except Exception:
+            return value[:19].replace("T", " ")
+
+    def _choose(self, choice: str) -> None:
+        rows = sorted({idx.row() for idx in
+                       self.table.selectionModel().selectedRows()})
+        if not rows:
+            QMessageBox.information(
+                self, "Конфликты",
+                "Сначала выделите хотя бы один конфликт в списке.")
+            return
+        self.choice = choice
+        self.selected_paths = [
+            self._conflicts[row]["cloud_path"] for row in rows
+            if 0 <= row < len(self._conflicts)]
+        self.accept()

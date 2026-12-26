@@ -3,7 +3,7 @@
 ; (пути к файлам — относительно папки скрипта)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.13.0"
+  #define MyAppVersion "0.13.2"
 #endif
 
 #define MyAppName "YaDisk Manager"

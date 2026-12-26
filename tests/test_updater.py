@@ -135,6 +135,82 @@ class TestFindUpdate(unittest.TestCase):
             self.assertIsNone(updater.find_update("u/r", "0.11.6"))
 
 
+class TestFindUpdateResult(unittest.TestCase):
+    """find_update_result: различает «обновлений нет» и ошибку проверки."""
+
+    def _release(self, tag, assets):
+        return mock.Mock(
+            status_code=200,
+            json=lambda: {"tag_name": tag, "body": "notes", "assets": assets},
+        )
+
+    def _patch_session(self, response_or_side_effect):
+        mock_session = mock.Mock()
+        if isinstance(response_or_side_effect, BaseException):
+            mock_session.get.side_effect = response_or_side_effect
+        else:
+            mock_session.get.return_value = response_or_side_effect
+        return mock.patch("updater.get_shared_session", return_value=mock_session)
+
+    def test_network_error_reports_error(self):
+        with self._patch_session(requests.RequestException("boom")):
+            info, err = updater.find_update_result("u/r", "0.11.6")
+        self.assertIsNone(info)
+        self.assertTrue(err)
+
+    def test_http_500_reports_error(self):
+        with self._patch_session(mock.Mock(status_code=500)):
+            info, err = updater.find_update_result("u/r", "0.11.6")
+        self.assertIsNone(info)
+        self.assertTrue(err)
+
+    def test_bad_json_reports_error(self):
+        resp = mock.Mock(status_code=200)
+        resp.json.side_effect = ValueError("not json")
+        with self._patch_session(resp):
+            info, err = updater.find_update_result("u/r", "0.11.6")
+        self.assertIsNone(info)
+        self.assertTrue(err)
+
+    def test_404_without_stable_releases_is_no_update(self):
+        """Все релизы pre-release: /releases/latest отдаёт 404 — это не ошибка."""
+        with self._patch_session(mock.Mock(status_code=404)):
+            info, err = updater.find_update_result(
+                "u/r", "0.11.6", include_prerelease=False)
+        self.assertIsNone(info)
+        self.assertEqual(err, "")
+
+    def test_404_while_listing_releases_is_error(self):
+        with self._patch_session(mock.Mock(status_code=404)):
+            info, err = updater.find_update_result(
+                "u/r", "0.11.6", include_prerelease=True)
+        self.assertIsNone(info)
+        self.assertTrue(err)
+
+    def test_success_update_has_no_error(self):
+        assets = [{
+            "name": "YaDiskManager_v0.12.0_portable.exe",
+            "browser_download_url": "https://x/YaDiskManager.exe",
+            "size": 55,
+        }]
+        with self._patch_session(self._release("v0.12.0", assets)):
+            info, err = updater.find_update_result("u/r", "0.11.6")
+        self.assertIsNotNone(info)
+        self.assertEqual(info.version, "0.12.0")
+        self.assertEqual(err, "")
+
+    def test_no_update_has_no_error(self):
+        with self._patch_session(self._release("v0.11.6", [])):
+            info, err = updater.find_update_result("u/r", "0.11.6")
+        self.assertIsNone(info)
+        self.assertEqual(err, "")
+
+    def test_empty_repo_has_no_error(self):
+        info, err = updater.find_update_result("", "0.11.6")
+        self.assertIsNone(info)
+        self.assertEqual(err, "")
+
+
 class TestApplyUpdateCreationFlags(unittest.TestCase):
     """apply_update: флаги запуска apply_update.bat.
 

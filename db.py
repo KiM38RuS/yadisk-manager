@@ -288,6 +288,26 @@ def set_auto_update_enabled(v: bool) -> None:
     update_config("auto_update_enabled", v)
 
 
+def get_last_update_check() -> Optional[dict]:
+    """Последняя завершённая проверка обновлений: {'at': unix_ts, 'ok': bool}.
+
+    Хранится в config.json, переживает перезапуск. None — проверок не было
+    (или запись повреждена).
+    """
+    v = load_config().get("last_update_check")
+    if not isinstance(v, dict):
+        return None
+    at = v.get("at")
+    if isinstance(at, bool) or not isinstance(at, (int, float)):
+        return None
+    return {"at": float(at), "ok": bool(v.get("ok", False))}
+
+
+def set_last_update_check(at: float, ok: bool) -> None:
+    """Записать время (unix-секунды) и успех последней проверки обновлений."""
+    update_config("last_update_check", {"at": float(at), "ok": bool(ok)})
+
+
 def get_log_window_geometry() -> str:
     """Сохранённая геометрия окна лога."""
     return load_config().get("log_window_geometry", "")
@@ -552,7 +572,11 @@ class Database:
         синхронизация не продолжится автоматически, поэтому
         сбрасываем их в корректный статус:
 
-        - Если local_path есть — файл был скачан до краша → downloaded
+        - Если local_path есть и история подтверждена (непустой
+          last_sync_md5) — файл был сверен с облаком → downloaded
+        - Если local_path есть, а истории нет — файл ещё ни разу не
+          выгружался/не сверялся → modified (история остаётся пустой,
+          чтобы его не удалили как «исчезнувший из облака»)
         - Если local_path нет — файл не был скачан → cloud_only
         """
         try:
@@ -561,22 +585,35 @@ class Database:
                 cur = self._conn.execute(
                     "UPDATE files SET status='downloaded', "
                     "updated_at=datetime('now') "
-                    "WHERE status='syncing' AND local_path IS NOT NULL"
+                    "WHERE status='syncing' AND local_path IS NOT NULL "
+                    "AND local_path != '' "
+                    "AND last_sync_md5 IS NOT NULL AND last_sync_md5 != ''"
                 )
                 dl_count = cur.rowcount
                 total += dl_count
+                cur1 = self._conn.execute(
+                    "UPDATE files SET status='modified', "
+                    "updated_at=datetime('now') "
+                    "WHERE status='syncing' AND local_path IS NOT NULL "
+                    "AND local_path != ''"
+                )
+                mod_count = cur1.rowcount
+                total += mod_count
                 cur2 = self._conn.execute(
                     "UPDATE files SET status='cloud_only', "
                     "local_path=NULL, local_mtime=NULL, "
                     "updated_at=datetime('now') "
-                    "WHERE status='syncing' AND local_path IS NULL"
+                    "WHERE status='syncing' "
+                    "AND (local_path IS NULL OR local_path = '')"
                 )
                 co_count = cur2.rowcount
                 total += co_count
                 if total:
                     logger.info("DB init: reset %d stale syncing entries "
-                                "(%d with local_path → downloaded, %d without → cloud_only)",
-                                total, dl_count, co_count)
+                                "(%d with local_path+history → downloaded, "
+                                "%d with local_path, no history → modified, "
+                                "%d without local_path → cloud_only)",
+                                total, dl_count, mod_count, co_count)
                     self._conn.commit()
         except Exception as e:
             logger.error("Failed to reset stale syncing statuses: %s", e)
@@ -672,6 +709,10 @@ class Database:
                 # === Шаг 1b: локально скачанные файлы, которых нет в API.
                 # Записи НЕ удаляем — возвращаем вызывающему коду
                 # (Tasks 5–6 переводят их в offline-режим).
+                # Исчезнувшим может быть только файл с подтверждённой историей
+                # синхронизации: status='downloaded' или непустой last_sync_md5.
+                # Иначе новый локальный файл (status='modified', истории нет)
+                # при первом подключении папки попал бы в резолвер и был удалён.
                 vanished_rows = self._conn.execute("""\
                     SELECT cloud_path, local_path, md5, last_sync_md5, type, status
                     FROM files
@@ -679,6 +720,8 @@ class Database:
                       AND cloud_path != ?
                       AND cloud_path NOT LIKE ? ESCAPE '\\'
                       AND status != 'syncing'
+                      AND (status = 'downloaded'
+                           OR (last_sync_md5 IS NOT NULL AND last_sync_md5 != ''))
                       AND type = 'file'
                       AND local_path IS NOT NULL AND local_path != ''
                 """, (pattern, parent_path, pattern + "/%")).fetchall()
@@ -835,6 +878,39 @@ class Database:
             self._conn.commit()
         self.invalidate_folder_cache(cloud_path)
 
+    def set_modified_local(self, cloud_path: str, local_path: str,
+                           size: int = 0, modified: str = "",
+                           md5: str = "") -> None:
+        """Отметить файл как локально изменённый (истории синхронизации нет).
+
+        Используется, когда локальная копия найдена, но сверки с облаком ещё
+        не было: стартовый скан, nav-fix, первичное подключение папки кеша.
+        `last_sync_md5` намеренно сбрасывается — выдуманная история заставила
+        бы программу считать локальную версию синхронизированной и откатить
+        её старым облаком (или удалить файл как «исчезнувший из облака»).
+        """
+        now = _now()
+        name = cloud_path.rstrip("/").split("/")[-1]
+        with self._lock:
+            self._conn.execute("""
+                INSERT INTO files (cloud_path, name, type, size, modified, md5,
+                                   local_path, local_mtime, last_sync_md5,
+                                   status, updated_at)
+                VALUES (?, ?, 'file', ?, ?, ?, ?, ?, '', 'modified', ?)
+                ON CONFLICT(cloud_path) DO UPDATE SET
+                    status='modified',
+                    local_path=excluded.local_path,
+                    local_mtime=excluded.local_mtime,
+                    size=CASE WHEN excluded.size > 0
+                              THEN excluded.size ELSE size END,
+                    modified=COALESCE(NULLIF(excluded.modified, ''), modified),
+                    md5=COALESCE(NULLIF(excluded.md5, ''), md5),
+                    last_sync_md5='',
+                    updated_at=excluded.updated_at
+            """, (cloud_path, name, size, modified, md5, local_path, now, now))
+            self._conn.commit()
+        self.invalidate_folder_cache(cloud_path)
+
     def set_cloud_only(self, cloud_path: str) -> None:
         """Сбросить статус — файл только в облаке."""
         now = _now()
@@ -987,10 +1063,19 @@ class Database:
         return dict(row) if row else None
 
     def get_local_files_not_in(self, cloud_paths: set[str]) -> list[dict]:
-        """Все файлы с локальной копией, отсутствующие в облачном списке."""
+        """Все файлы с локальной копией, отсутствующие в облачном списке.
+
+        Возвращаются только записи с подтверждённой историей синхронизации
+        (`status='downloaded'` или непустой `last_sync_md5`): новый локальный
+        файл, который ещё ни разу не выгружался, «исчезнувшим» не считается,
+        иначе при первом подключении папки кеша его бы удалили.
+        """
         rows = self._read_conn.execute("""
             SELECT cloud_path, local_path, md5, last_sync_md5, status FROM files
             WHERE type='file' AND local_path IS NOT NULL AND local_path != ''
+              AND status != 'syncing'
+              AND (status = 'downloaded'
+                   OR (last_sync_md5 IS NOT NULL AND last_sync_md5 != ''))
             ORDER BY cloud_path ASC
         """).fetchall()
         return [dict(r) for r in rows

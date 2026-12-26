@@ -45,6 +45,36 @@ def _parse_mtime(iso_str: str) -> float:
         return 0.0
 
 
+# Допуск сравнения mtime для записей С ПОДТВЕРЖДЁННОЙ историей: файловые
+# системы/архиваторы теряют доли секунды, облако хранит время до секунды.
+# При первичном слиянии (истории нет) mtime не используется вовсе.
+SYNC_MTIME_TOLERANCE_SEC = 1.0
+
+
+# ── первичное слияние (нет истории синхронизации) ────────
+
+
+def resolve_first_merge(local_md5: str, cloud_md5: str) -> str:
+    """Решить, что делать при первичном слиянии (истории синхронизации нет).
+
+    Возвращает:
+      "match"    — MD5 совпадают, файл уже синхронизирован (ничего не делать);
+      "upload"   — облачной копии нет → выгружаем новый локальный файл;
+      "conflict" — облачная копия есть и отличается → отложенный конфликт.
+
+    mtime здесь намеренно не используется: локальная дата модификации
+    ненадёжна (часы, архиваторы, копирование с сохранением даты). Если
+    доверять ей, старый локальный файл со «сбитой» датой молча перезапишет
+    свежую облачную версию с другого ПК. Без `last_sync_md5` доказать,
+    какая версия новее, нельзя — решает пользователь.
+    """
+    if not cloud_md5:
+        return "upload"
+    if local_md5 and local_md5 == cloud_md5:
+        return "match"
+    return "conflict"
+
+
 def _upsert_local(database, cloud_path: str, name: str,
                   local_path: str, size: int, md5: str,
                   cloud_item: dict) -> None:
@@ -176,7 +206,7 @@ def full_sync(api, database, cache_dir: str) -> dict:
     Возвращает словарь со счётчиками: matched, uploaded, downloaded, moved, deleted.
     """
     result = {"matched": 0, "uploaded": 0, "downloaded": 0,
-              "moved": 0, "deleted": 0}
+              "moved": 0, "deleted": 0, "conflicts": 0}
 
     if not os.path.isdir(cache_dir):
         logger.info("FullSync: cache dir empty, nothing to sync")
@@ -231,8 +261,36 @@ def full_sync(api, database, cache_dir: str) -> dict:
                     result["matched"] += 1
                     continue
 
+                db_rec = database.get_file(cp)
+                last_sync_md5 = (db_rec or {}).get("last_sync_md5") or ""
+                if not last_sync_md5:
+                    # Облачная запись есть, но MD5 нет — сравнивать нечем.
+                    # Молча выгружать нельзя: содержимое облака неизвестно.
+                    decision = ("conflict" if not cloud_md5
+                                else resolve_first_merge(local_md5, cloud_md5))
+                    if decision == "match":
+                        _upsert_local(database, cp, name, local_path,
+                                      local_size, local_md5, ci)
+                        database.set_downloaded(cp, local_path,
+                                                last_sync_md5=cloud_md5)
+                        result["matched"] += 1
+                    elif decision == "upload":
+                        logger.info("FullSync first merge upload: %s "
+                                    "(no cloud copy, no sync history)", cp)
+                        _do_upload(api, database, local_path, cp,
+                                   name, local_size, local_md5, ci)
+                        result["uploaded"] += 1
+                    else:
+                        logger.warning("FullSync first merge conflict: %s "
+                                       "(no sync history, MD5 differs)", cp)
+                        database.set_modified_local(
+                            cp, local_path, local_size,
+                            ci.get("modified", ""), cloud_md5)
+                        result["conflicts"] += 1
+                    continue
+
                 cloud_mtime = _parse_mtime(ci.get("modified", ""))
-                if local_mtime > cloud_mtime + 1:
+                if local_mtime > cloud_mtime + SYNC_MTIME_TOLERANCE_SEC:
                     logger.info("FullSync upload: %s (local newer)", cp)
                     _do_upload(api, database, local_path, cp,
                                name, local_size, local_md5, ci)
@@ -256,7 +314,9 @@ def full_sync(api, database, cache_dir: str) -> dict:
 
                 # Проверка: файл был скачан, но удалён из облака?
                 db_rec = database.get_file(cp)
-                if db_rec and db_rec.get("status") == "downloaded":
+                if (db_rec and (db_rec.get("status") == "downloaded"
+                              or (db_rec.get("last_sync_md5") is not None and
+                                       db_rec.get("last_sync_md5") != ""))):
                     logger.info("FullSync delete: %s (removed from cloud)", cp)
                     try:
                         os.remove(local_path)
@@ -283,7 +343,8 @@ def full_sync(api, database, cache_dir: str) -> dict:
                 logger.info("FullSync cleanup DB: %s", cp)
 
     logger.info("FullSync done: %(matched)d matched, %(uploaded)d uploaded, "
-                "%(downloaded)d downloaded, %(moved)d moved, %(deleted)d deleted",
+                "%(downloaded)d downloaded, %(moved)d moved, %(deleted)d deleted, "
+                "%(conflicts)d conflicts",
                 result)
     return result
 

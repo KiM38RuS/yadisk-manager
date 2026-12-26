@@ -111,9 +111,11 @@ def test_cancel_in_dialog_keeps_conflict_indicator(qapp):
     mw = _mock_window()
     mw._register_conflict("/docs/a.txt", "/cache/a.txt",
                           "local123", "cloud456", cloud_size=42)
-    yes, no, cancel = MagicMock(), MagicMock(), MagicMock()
+    yes, no, both, cancel = (MagicMock(), MagicMock(), MagicMock(),
+                             MagicMock())
     with patch("ui.QMessageBox") as message_box:
-        message_box.return_value.addButton.side_effect = [yes, no, cancel]
+        message_box.return_value.addButton.side_effect = [
+            yes, no, both, cancel]
         message_box.return_value.clickedButton.return_value = cancel
         mw._show_conflict_dialog(**mw._pending_conflicts[0])
 

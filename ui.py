@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
     QSplitter, QTreeView, QTableView, QHeaderView,
     QPushButton, QToolBar, QMenu, QMenuBar, QStatusBar,
     QLabel, QMessageBox, QSystemTrayIcon, QStyle, QProgressBar,
-    QAbstractItemView, QFileDialog, QInputDialog,
+    QAbstractItemView, QFileDialog, QInputDialog, QDialog,
     QToolButton, QListView, QListWidget, QSizePolicy, QFrame,
     QLineEdit, QStackedWidget, QSlider,
 )
@@ -65,7 +65,9 @@ from ui_table_model import (
     COL_LOCATION, apply_table_header_defaults, save_header_state,
     restore_header_state,
 )
-from ui_dialogs import AuthDialog, SettingsDialog, UpdateDialog
+from ui_dialogs import (
+    AuthDialog, SettingsDialog, UpdateDialog, ConflictListDialog,
+)
 from ui_threads import (
     WorkerThread as _WorkerThread,
     SyncThread as _SyncThread,
@@ -85,6 +87,7 @@ from ui_threads import (
     PasteFilesThread as _PasteFilesThread,
     DbChildrenThread,
     DirPathsThread,
+    CopyFileThread as _CopyFileThread,
 )
 from ui_search_edit import SearchEdit
 from ui_breadcrumbs import BreadcrumbBar
@@ -248,6 +251,10 @@ class MainWindow(QMainWindow):
         # Неразрешённые конфликты (PLANS 3.12): диалог не открывается сразу,
         # вместо этого — уведомление в трее и надпись в строке состояния
         self._pending_conflicts: list[dict] = []
+        # Массовое разрешение «Сохранить оба»: после выгрузки локальной копии
+        # на новый облачный путь остаётся скачать исходную облачную версию.
+        self._keep_both_after_upload: dict[str, tuple[str, str]] = {}
+        self._keep_both_in_progress: set[str] = set()
         self._toggle_state = None  # legacy — kept for safety
         self._first_close_hint = True  # показать уведомление в трее при первом сворачивании
         self._force_close = False  # True = реальный выход, не сворачивание
@@ -681,6 +688,9 @@ class MainWindow(QMainWindow):
         for cp in fixed_paths:
             self._pend_upload.add(cp)
             self._update_tree_status(cp)
+        if fixed_paths:
+            # Планируем flush, иначе nav-fix файлы ждут следующего события
+            self._schedule_upload_flush()
         # Lazy reverse sync: поставить в очередь MetaFetch
         for cp, lp, lsmd5 in reverse_checks:
             self._queue_reverse_meta_fetch(cp, lp, lsmd5)
@@ -2263,7 +2273,7 @@ class MainWindow(QMainWindow):
         Если включён «бесшумный» режим (auto_update_enabled) — обновление
         скачивается в фоне без диалога и применяется при перезапуске.
         """
-        if not db.get_check_updates_enabled() and not db.get_auto_update_enabled():
+        if not db.get_check_updates_enabled():
             return
         if self._update_thread is not None or self._update_dialog is not None \
                 or self._update_download is not None:
@@ -2295,9 +2305,12 @@ class MainWindow(QMainWindow):
 
     def _on_update_checked(self, info, error, auto: bool):
         self._update_thread = None
+        db.set_last_update_check(time.time(), not bool(error))
         if error:
             logger.warning("Update check error: %s", error)
             return
+        if auto and not db.get_check_updates_enabled():
+            return  # мастер-флажок выключили, пока проверка была в полёте
         if info is None:
             if not auto:
                 self._tray_show()
@@ -2373,7 +2386,7 @@ class MainWindow(QMainWindow):
         if self._pending_update is not None:
             self._show_update_dialog()
 
-    def _show_update_dialog(self):
+    def _show_update_dialog(self, start_download: bool = False):
         if self._update_dialog is not None:
             return
         if self._update_download is not None:
@@ -2383,6 +2396,8 @@ class MainWindow(QMainWindow):
         self._update_dialog = dlg
         dlg.finished.connect(self._on_update_dialog_closed)
         dlg.show()
+        if start_download:
+            dlg.start_download()
 
     def _on_update_dialog_closed(self, _result: int):
         self._update_dialog = None
@@ -2405,7 +2420,14 @@ class MainWindow(QMainWindow):
         # DoubleClick — игнорируем (вообще ничего не делаем)
 
     def _tray_show(self):
-        self.show()
+        if self.isMinimized():
+            # show() не снимает WindowMinimized на Windows — окно остаётся свёрнутым.
+            if self.windowState() & Qt.WindowMaximized:
+                self.showMaximized()
+            else:
+                self.showNormal()
+        else:
+            self.show()
         self.raise_()
         self.activateWindow()
         # Окно лога было скрыто вместе с Менеджером (сворачивание/закрытие) —
@@ -2544,10 +2566,25 @@ class MainWindow(QMainWindow):
 
         # Добавляем ref на поток, чтобы не собрался GC
         thread = _StartupScanThread(self._api, self._db, cache_dir, self)
+        thread.pending_upload.connect(self._on_startup_pending_uploads)
         thread.finished.connect(self._on_startup_scan_done)
         thread.finished.connect(thread.deleteLater)
         self._startup_scan_thread = thread
         thread.start()
+
+    def _on_startup_pending_uploads(self, paths: list) -> None:
+        """Стартовый скан нашёл локальные файлы без истории синхронизации.
+
+        Такие файлы нельзя считать скачанными — их нужно выгрузить (или
+        разрешить конфликт), поэтому ставим их в общую очередь upload.
+        """
+        if not paths:
+            return
+        logger.info("Startup scan: %d local file(s) queued for upload",
+                    len(paths))
+        for cp in paths:
+            self._pend_upload.add(cp)
+        self._schedule_upload_flush()
 
     def _on_startup_scan_done(self):
         """Обработка результатов стартового сканирования (главный поток)."""
@@ -3137,14 +3174,32 @@ class MainWindow(QMainWindow):
         # Обновляем путь в БД
         self._db.remove_file(cloud_path)
         item_type = old_rec.get("type", "file")
-        self._db.upsert_file(
-            new_cloud, os.path.basename(dst_path), item_type,
-            size=old_rec.get("size", 0),
-            modified=old_rec.get("modified", ""),
-            md5=old_rec.get("md5", ""),
-        )
-        self._db.set_downloaded(new_cloud, dst_path,
-                                last_sync_md5=old_rec.get("last_sync_md5", ""))
+        last_sync_md5 = old_rec.get("last_sync_md5") or ""
+        # История синхронизации не выдумывается: перенос файла не является
+        # сверкой с облаком. Если истории не было (modified/syncing/новая
+        # запись) — новый путь получает статус modified с пустым last_sync_md5.
+        # Папки (type='dir') остаются как раньше: содержимого/истории у них нет.
+        if (item_type != "file"
+                or (old_rec.get("status") == "downloaded" and last_sync_md5)):
+            self._db.upsert_file(
+                new_cloud, os.path.basename(dst_path), item_type,
+                size=old_rec.get("size", 0),
+                modified=old_rec.get("modified", ""),
+                md5=old_rec.get("md5", ""),
+            )
+            self._db.set_downloaded(new_cloud, dst_path,
+                                    last_sync_md5=last_sync_md5)
+        else:
+            try:
+                size = os.path.getsize(dst_path)
+                modified = datetime.fromtimestamp(
+                    os.path.getmtime(dst_path), tz=timezone.utc).isoformat()
+            except OSError:
+                size = old_rec.get("size", 0)
+                modified = old_rec.get("modified", "")
+            self._db.set_modified_local(
+                new_cloud, dst_path, size, modified,
+                old_rec.get("md5", ""))
         self._navigate_to_folder(self._current_path)
 
     def _requeue_dirty_uploads(self) -> None:
@@ -3198,7 +3253,14 @@ class MainWindow(QMainWindow):
 
         last_sync_md5 = ""
         if info:
-            last_sync_md5 = info.get("last_sync_md5") or info.get("md5") or ""
+            # История синхронизации — только last_sync_md5. Fallback на md5
+            # оставляем для легаси-записей 'downloaded' (до появления поля).
+            # Для 'modified' md5 — это облачный хеш, а не подтверждённая
+            # сверка: подставив его, мы приняли бы локальную правку за
+            # синхронизированную.
+            last_sync_md5 = info.get("last_sync_md5") or ""
+            if not last_sync_md5 and (info.get("status") or "") == "downloaded":
+                last_sync_md5 = info.get("md5") or ""
 
         # ── лимит одновременных MetaFetch ────────────────
         if self._active_meta_fetches >= self._max_meta_concurrent:
@@ -3260,6 +3322,34 @@ class MainWindow(QMainWindow):
             self._update_tree_status(cloud_path)
             return
 
+        # Первичное слияние: истории синхронизации нет, а MD5 различаются.
+        # mtime не используем: локальная дата ненадёжна, и старый файл со
+        # «сбитой» датой молча перезаписал бы свежую облачную версию с
+        # другого ПК. Всегда отложенный конфликт — решает пользователь.
+        cloud_exists = result.get("cloud_exists", bool(cloud_md5))
+        if (cloud_exists and not last_sync_md5
+                and (not local_md5 or cloud_md5 != local_md5)):
+            decision = ("conflict" if (not cloud_md5 or not local_md5)
+                        else sync.resolve_first_merge(local_md5, cloud_md5))
+            if decision == "match":
+                self._db.set_downloaded(cloud_path, local_path,
+                                        last_sync_md5=cloud_md5)
+                self._syncing.discard(cloud_path)
+                self.table_model.update_status(cloud_path, "downloaded")
+                self._update_tree_status(cloud_path)
+                return
+            logger.warning(
+                "First merge conflict (no sync history): %s", cloud_path)
+            # Файл ждёт решения пользователя: не оставляем 'syncing'
+            # (watcher/новая запись), иначе статус застрянет навсегда.
+            self._db.set_status(cloud_path, "modified")
+            self._syncing.discard(cloud_path)
+            self.table_model.update_status(cloud_path, "modified")
+            self._update_tree_status(cloud_path)
+            self._handle_conflict(cloud_path, local_path, local_md5,
+                                  cloud_md5, cloud_size, cloud_modified)
+            return
+
         # ── загружаем ────────────────────────────────────
         self._start_upload(cloud_path, local_path, local_md5)
 
@@ -3271,14 +3361,16 @@ class MainWindow(QMainWindow):
         Окно Менеджера не поднимается и диалог не открывается сразу — только
         по клику по надписи «⚠️ Конфликт с облаком» (PLANS 3.12).
         """
-        # Offscreen / headless (интеграционные тесты) — авто-отмена, не блокировать
+        # Offscreen / headless (интеграционные тесты) — авто-отмена, не блокировать.
+        # История синхронизации НЕ подменяется: иначе первый конфликт без
+        # истории превратился бы в «синхронизировано» и следующая сверка
+        # молча выгрузила бы локальную версию поверх облачной.
         if QGuiApplication.platformName() == "offscreen":
             logger.warning(
                 "Conflict auto-cancelled (offscreen): %s local=%s cloud=%s",
                 cloud_path, local_md5[:8] if local_md5 else "-",
                 cloud_md5[:8] if cloud_md5 else "-"
             )
-            self._db.update_last_sync_md5(cloud_path, cloud_md5)
             return
 
         self._register_conflict(
@@ -3309,7 +3401,7 @@ class MainWindow(QMainWindow):
         name = os.path.basename(cloud_path.rstrip("/")) or cloud_path
         self._notify(
             "Конфликт синхронизации",
-            f"{name}: файл изменён и локально, и в облаке. "
+            f"{name}: локальная и облачная версии различаются. "
             f"Нажмите «{CONFLICT_LABEL_TEXT}» в строке состояния, "
             f"чтобы выбрать версию.",
             QSystemTrayIcon.Warning)
@@ -3326,21 +3418,143 @@ class MainWindow(QMainWindow):
             label.hide()
 
     def _on_conflict_label_clicked(self) -> None:
-        """Клик по надписи — поднять окно и открыть диалог первого конфликта."""
+        """Клик по надписи — поднять окно и открыть разрешение конфликтов."""
         conflicts = getattr(self, "_pending_conflicts", None)
         if not conflicts:
             return
-        conflict = conflicts[0]
         self._tray_show()
-        self._show_conflict_dialog(**conflict)
+        if len(conflicts) == 1:
+            self._show_conflict_dialog(**conflicts[0])
+        else:
+            self._show_conflicts_dialog()
 
     def _clear_pending_conflict(self) -> None:
         """Убрать один разрешённый конфликт и обновить индикацию."""
-        conflicts = getattr(self, "_pending_conflicts", None)
+        conflicts = getattr(self, "_pending_conflicts", None) or []
         if conflicts:
             conflicts.pop(0)
         self._set_conflict_indicator(bool(conflicts))
         self._refresh_app_status()
+
+    def _remove_pending_conflict(self, cloud_path: str) -> None:
+        """Убрать конкретный конфликт из очереди и обновить индикацию."""
+        conflicts = getattr(self, "_pending_conflicts", None) or []
+        for i, conflict in enumerate(conflicts):
+            if conflict.get("cloud_path") == cloud_path:
+                conflicts.pop(i)
+                break
+        self._set_conflict_indicator(bool(conflicts))
+        self._refresh_app_status()
+
+    def _show_conflicts_dialog(self) -> None:
+        """Список всех конфликтов с массовым разрешением (PLANS 3.16)."""
+        conflicts = getattr(self, "_pending_conflicts", None) or []
+        if not conflicts:
+            return
+        dlg = ConflictListDialog(conflicts, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        by_path = {c["cloud_path"]: c for c in conflicts}
+        for cloud_path in dlg.selected_paths:
+            conflict = by_path.get(cloud_path)
+            if conflict is not None:
+                self._resolve_conflict(conflict, dlg.choice)
+
+    def _resolve_conflict(self, conflict: dict, choice: str) -> None:
+        """Применить выбранное действие к одному конфликту."""
+        cloud_path = conflict["cloud_path"]
+        local_path = conflict["local_path"]
+        local_md5 = conflict.get("local_md5") or ""
+        cloud_md5 = conflict.get("cloud_md5") or ""
+        if choice == ConflictListDialog.CHOICE_LOCAL:
+            # Сохраняем локальную, перезаписываем облачную.
+            # Немедленно обновляем last_sync_md5, чтобы повторный MetaFetch
+            # не показал тот же конфликт ещё раз.
+            if local_md5:
+                self._db.update_last_sync_md5(cloud_path, local_md5)
+            self._remove_pending_conflict(cloud_path)
+            self._start_upload(cloud_path, local_path, local_md5)
+        elif choice == ConflictListDialog.CHOICE_CLOUD:
+            # Скачиваем облачную, перезаписываем локальную.
+            self._db.update_last_sync_md5(cloud_path, cloud_md5)
+            self._remove_pending_conflict(cloud_path)
+            self._start_download(cloud_path, local_path)
+        elif choice == ConflictListDialog.CHOICE_BOTH:
+            self._keep_both_conflict(conflict)
+
+    def _keep_both_paths(self, cloud_path: str,
+                         local_path: str) -> tuple[str, str]:
+        """Свободные локальный и облачный пути для копии локальной версии."""
+        folder = os.path.dirname(local_path)
+        name = os.path.basename(local_path)
+        stem, ext = os.path.splitext(name)
+        parent = cloud_path.rsplit("/", 1)[0] if "/" in cloud_path else ""
+        # Метка времени делает коллизию с чужим облачным файлом практически
+        # невозможной: БД может не знать о файле, созданном на другом ПК.
+        stamp = datetime.now().strftime("%Y-%m-%d %H-%M-%S")
+        for i in range(1, 1000):
+            suffix = (f" (локальная копия {stamp})" if i == 1
+                      else f" (локальная копия {stamp} {i})")
+            candidate_name = f"{stem}{suffix}{ext}"
+            candidate_local = os.path.join(folder, candidate_name)
+            candidate_cloud = (f"{parent}/{candidate_name}" if parent
+                               else f"/{candidate_name}")
+            if (not os.path.exists(candidate_local)
+                    and self._db.get_file(candidate_cloud) is None):
+                return candidate_local, candidate_cloud
+        raise RuntimeError(f"Не удалось подобрать имя копии для {cloud_path}")
+
+    def _keep_both_conflict(self, conflict: dict) -> None:
+        """«Сохранить оба»: копия локальной версии уйдёт рядом в облако.
+
+        После успешной выгрузки копии исходный путь получает облачную
+        версию. Пока копия не выгружена, конфликт остаётся в очереди —
+        при ошибке ничего не теряется.
+        """
+        cloud_path = conflict["cloud_path"]
+        if cloud_path in self._keep_both_in_progress:
+            return
+        local_path = conflict["local_path"]
+        try:
+            sibling_local, sibling_cloud = self._keep_both_paths(
+                cloud_path, local_path)
+        except Exception as e:
+            logger.error("Keep both: cannot build copy path for %s: %s",
+                         cloud_path, e)
+            self._notify("Конфликт синхронизации",
+                         f"{os.path.basename(cloud_path)}: не удалось "
+                         f"подготовить копию — {e}",
+                         QSystemTrayIcon.Warning)
+            return
+        self._keep_both_in_progress.add(cloud_path)
+        thread = _CopyFileThread(local_path, sibling_local, self)
+        thread.copied.connect(
+            lambda dst, md5, c=conflict, sc=sibling_cloud:
+            self._on_keep_both_copy_finished(c, sc, dst, md5))
+        thread.error.connect(
+            lambda msg, cp=cloud_path:
+            self._on_keep_both_copy_error(cp, msg))
+        thread.finished.connect(thread.deleteLater)
+        self._active_threads.append(thread)
+        thread.finished.connect(lambda: self._cleanup_thread(thread))
+        thread.start()
+
+    def _on_keep_both_copy_finished(self, conflict: dict, sibling_cloud: str,
+                                    sibling_local: str,
+                                    sibling_md5: str) -> None:
+        cloud_path = conflict["cloud_path"]
+        # После выгрузки копии нужно скачать исходную облачную версию.
+        self._keep_both_after_upload[sibling_cloud] = (
+            cloud_path, conflict["local_path"])
+        self._start_upload(sibling_cloud, sibling_local, sibling_md5)
+
+    def _on_keep_both_copy_error(self, cloud_path: str, msg: str) -> None:
+        self._keep_both_in_progress.discard(cloud_path)
+        self._notify(
+            "Конфликт синхронизации",
+            f"{os.path.basename(cloud_path)}: не удалось сохранить "
+            f"локальную копию — {msg}",
+            QSystemTrayIcon.Warning)
 
     def _show_conflict_dialog(self, cloud_path, local_path,
                               local_md5: str, cloud_md5: str,
@@ -3365,37 +3579,10 @@ class MainWindow(QMainWindow):
             except Exception:
                 cloud_time_str = cloud_modified[:19].replace("T", " ")
 
-        # Определяем, какая версия новее — через Unix timestamps
-        # (избегаем проблем naive vs aware datetime)
-        try:
-            local_ts = os.stat(local_path).st_mtime  # всегда UTC-based
-        except OSError:
-            local_ts = 0
-
-        cloud_ts = 0
-        if cloud_modified:
-            try:
-                cd = datetime.fromisoformat(
-                    cloud_modified.replace("Z", "+00:00"))
-                if cd.tzinfo is None:
-                    # Нет таймзоны — считаем что это UTC
-                    cd = cd.replace(tzinfo=timezone.utc)
-                cloud_ts = cd.timestamp()
-            except Exception:
-                pass
-
         local_size_str = _human_size(local_size)
         cloud_size_str = _human_size(cloud_size)
-
-        if local_ts > cloud_ts:
-            local_label = f"Локальная версия ({local_size_str}): {local_mtime} (новее)"
-            cloud_label = f"Облачная версия ({cloud_size_str}): {cloud_time_str}"
-        elif cloud_ts > local_ts:
-            local_label = f"Локальная версия ({local_size_str}): {local_mtime}"
-            cloud_label = f"Облачная версия ({cloud_size_str}): {cloud_time_str} (новее)"
-        else:
-            local_label = f"Локальная версия ({local_size_str}): {local_mtime}"
-            cloud_label = f"Облачная версия ({cloud_size_str}): {cloud_time_str}"
+        local_label = f"Локальная версия ({local_size_str}): {local_mtime}"
+        cloud_label = f"Облачная версия ({cloud_size_str}): {cloud_time_str}"
 
         msg = QMessageBox(self)
         msg.setWindowModality(Qt.WindowModal)
@@ -3409,30 +3596,32 @@ class MainWindow(QMainWindow):
             f"Что делать?\n\n"
             f"  • Да — оставить локальную версию (загрузить в облако)\n"
             f"  • Нет — скачать облачную версию (заменить локальную)\n"
+            f"  • Сохранить оба — локальная копия уйдёт рядом в облако,\n"
+            f"    а исходный файл получит облачную версию\n"
             f"  • Отмена — ничего не делать"
         )
         btn_yes = msg.addButton("Да", QMessageBox.YesRole)
         btn_no = msg.addButton("Нет", QMessageBox.NoRole)
+        btn_both = msg.addButton("Сохранить оба", QMessageBox.ActionRole)
         btn_cancel = msg.addButton("Отмена", QMessageBox.RejectRole)
         msg.setDefaultButton(btn_cancel)
 
         msg.exec()
 
+        conflict = {
+            "cloud_path": cloud_path,
+            "local_path": local_path,
+            "local_md5": local_md5,
+            "cloud_md5": cloud_md5,
+            "cloud_size": cloud_size,
+            "cloud_modified": cloud_modified,
+        }
         if msg.clickedButton() == btn_yes:
-            # Сохраняем локальную, перезаписываем облачную
-            # Немедленно обновляем last_sync_md5, чтобы повторный MetaFetch
-            # не показал тот же конфликт ещё раз
-            if local_md5:
-                self._db.update_last_sync_md5(cloud_path, local_md5)
-            self._clear_pending_conflict()
-            self._start_upload(cloud_path, local_path, local_md5)
+            self._resolve_conflict(conflict, ConflictListDialog.CHOICE_LOCAL)
         elif msg.clickedButton() == btn_no:
-            # Скачиваем облачную, перезаписываем локальную
-            # Немедленно обновляем last_sync_md5 = cloud_md5, чтобы
-            # любые последующие MetaFetch видели файл синхронизированным
-            self._db.update_last_sync_md5(cloud_path, cloud_md5)
-            self._clear_pending_conflict()
-            self._start_download(cloud_path, local_path)
+            self._resolve_conflict(conflict, ConflictListDialog.CHOICE_CLOUD)
+        elif msg.clickedButton() == btn_both:
+            self._resolve_conflict(conflict, ConflictListDialog.CHOICE_BOTH)
         # Отмена — конфликт остаётся в списке: надпись и статус «ошибка
         # синхронизации» не пропадают, диалог можно открыть ещё раз
 
@@ -3671,6 +3860,19 @@ class MainWindow(QMainWindow):
                     self._hide_progress()
                     self._schedule_toolbar_update()
                     logger.warning("Worker error: %s %s — reset to cloud_only", action, cloud_path)
+                    keep_both_map = getattr(
+                        self, "_keep_both_after_upload", None)
+                    pending_keep_both = (
+                        keep_both_map.pop(cloud_path, None)
+                        if isinstance(keep_both_map, dict) else None)
+                    if pending_keep_both:
+                        original_cloud, _original_local = pending_keep_both
+                        self._keep_both_in_progress.discard(original_cloud)
+                        self._notify(
+                            "Конфликт синхронизации",
+                            f"{os.path.basename(original_cloud)}: не удалось "
+                            f"выгрузить локальную копию — конфликт оставлен",
+                            QSystemTrayIcon.Warning)
                     if action == "upload":
                         self._upload_stamps.pop(cloud_path, None)
                         self._active_uploads = max(0, self._active_uploads - 1)
@@ -3739,6 +3941,18 @@ class MainWindow(QMainWindow):
                     self._hide_progress()
                     self._schedule_toolbar_update()
                     logger.info("Uploaded: %s", cloud_path)
+                    # «Сохранить оба»: локальная копия уже в облаке —
+                    # теперь исходный путь получает облачную версию.
+                    keep_both_map = getattr(
+                        self, "_keep_both_after_upload", None)
+                    pending_keep_both = (
+                        keep_both_map.pop(cloud_path, None)
+                        if isinstance(keep_both_map, dict) else None)
+                    if pending_keep_both:
+                        original_cloud, original_local = pending_keep_both
+                        self._keep_both_in_progress.discard(original_cloud)
+                        self._remove_pending_conflict(original_cloud)
+                        self._start_download(original_cloud, original_local)
                     # Пока файл «свежий» в облаке — не считаем его изменённым
                     # локально (защита от поздних событий watcher)
                     self._recently_uploaded.add(cloud_path)
@@ -6047,6 +6261,13 @@ class MainWindow(QMainWindow):
         # остаётся видимым и интерактивным, пока открыты Настройки.
         dlg.setWindowModality(Qt.WindowModal)
         dlg.exec()
+        # Пользователь нажал «Обновить» во вкладке «Обновления»: настройки
+        # уже сохранены как OK и закрыты — открываем окно обновления сразу
+        # с запущенным скачиванием.
+        info = getattr(dlg, "update_requested_info", None)
+        if info is not None:
+            self._pending_update = info
+            self._show_update_dialog(start_download=True)
 
     def _on_cache_changed(self, old_dir: str, new_dir: str):
         """Обработчик смены папки кеша в настройках (без перезапуска)."""

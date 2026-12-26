@@ -201,14 +201,31 @@ class FolderLoadThread(QThread):
                     lp = _local_path(r["cloud_path"])
                     if not lp or not os.path.exists(lp):
                         continue
-                # Файл есть на диске, но в БД как cloud_only — исправляем
+                # Файл есть на диске, но в БД как cloud_only — исправляем.
+                # История синхронизации не выдумывается: last_sync_md5 пишем
+                # только при реальном совпадении MD5 с облачным, иначе файл
+                # помечается 'modified' и уходит в очередь выгрузки.
                 try:
                     local_md5 = _md5_file(lp)
                 except OSError:
                     continue
-                self._database.set_downloaded(r["cloud_path"], lp, local_md5)
-                fixed_paths.append(r["cloud_path"])
-                logger.info("Nav fix: %s → downloaded (found locally)", r["cloud_path"])
+                cloud_md5 = (r["md5"] or "").strip()
+                if cloud_md5 and local_md5 == cloud_md5:
+                    # Содержимое совпадает с облачным — связываем, выгрузка
+                    # не нужна (в fixed_paths не попадает).
+                    self._database.set_downloaded(r["cloud_path"], lp,
+                                                  last_sync_md5=cloud_md5)
+                    logger.info("Nav fix: %s → downloaded (found locally)",
+                                r["cloud_path"])
+                else:
+                    # Версии расходятся, истории нет — файл уходит в очередь
+                    # выгрузки, решение «выгрузить или конфликт» примет MetaFetch.
+                    self._database.set_modified_local(
+                        r["cloud_path"], lp, r["size"] or 0,
+                        r["modified"] or "", cloud_md5)
+                    fixed_paths.append(r["cloud_path"])
+                    logger.info("Nav fix: %s → modified (local copy, "
+                                "no sync history)", r["cloud_path"])
 
             # Повторно читаем после возможных исправлений
             if fixed_paths:
@@ -643,6 +660,7 @@ class MetaFetchThread(QThread):
                 "cloud_size": meta.get("size", 0),
                 "cloud_path": self._cloud_path,
                 "local_md5": local_md5,
+                "cloud_exists": True,
             })
         except Exception as e:
             err_str = str(e)
@@ -656,6 +674,7 @@ class MetaFetchThread(QThread):
                 "cloud_size": 0,
                 "cloud_path": self._cloud_path,
                 "local_md5": local_md5,
+                "cloud_exists": False,
             })
 
     @staticmethod
@@ -681,6 +700,9 @@ class StartupScanThread(QThread):
     # → два наблюдателя. Используем встроенный finished.
     auth_error = Signal(str)  # ошибка авторизации
     network_error = Signal()  # нет интернета
+    # Локальные файлы без подтверждённой истории синхронизации, которые нужно
+    # выгрузить в облако (list[str] cloud_path). UI ставит их в очередь upload.
+    pending_upload = Signal(list)
 
     def __init__(self, api, database, cache_dir, parent=None):
         super().__init__(parent)
@@ -761,13 +783,26 @@ class StartupScanThread(QThread):
                      len(stale), len(changed), len(new_files), len(new_dirs))
         
         # Обрабатываем результаты в этом же потоке (без блокировки UI)
-        self._process_results(stale, changed, new_files, new_dirs)
+        pending = self._process_results(stale, changed, new_files, new_dirs)
+        if pending:
+            logger.info("StartupScanThread: %d file(s) queued for upload",
+                        len(pending))
+            self.pending_upload.emit(pending)
 
         # finished НЕ эмитить вручную: встроенный QThread.finished сработает
         # сам при выходе из run() (см. комментарий выше к объявлению класса)
 
-    def _process_results(self, stale: set, changed: set, new_files: set, new_dirs: set):
-        """Обработка результатов сканирования в фоне."""
+    def _process_results(self, stale: set, changed: set, new_files: set,
+                         new_dirs: set) -> list[str]:
+        """Обработка результатов сканирования в фоне.
+
+        Возвращает cloud_path локальных файлов, у которых нет подтверждённой
+        истории синхронизации: их нельзя помечать `downloaded` (иначе они
+        считаются сверенными с облаком и могут быть удалены/затёрты старым
+        облачным содержимым), их нужно выгрузить — решение «выгрузить или
+        конфликт» примет MetaFetch (`sync.resolve_first_merge`).
+        """
+        pending_upload: list[str] = []
         # Проверяем, был ли кеш восстановлен (флаг устанавливается в MainWindow._check_cache_dir)
         # Флаг хранится в экземпляре БД как атрибут
         cache_was_restored = getattr(self._database, '_cache_was_restored', False)
@@ -778,13 +813,13 @@ class StartupScanThread(QThread):
             logger.info("Restore: queuing %d files for re-download", len(stale))
             for cp in stale:
                 if self._stop_requested:
-                    return
+                    return pending_upload
                 self._database.set_status(cp, "syncing")
         else:
             # Stale — обновляем статус
             for cp in stale:
                 if self._stop_requested:
-                    return
+                    return pending_upload
                 self._database.set_cloud_only(cp)
                 logger.info("Startup: local file missing, set cloud_only: %s", cp)
 
@@ -793,12 +828,15 @@ class StartupScanThread(QThread):
             logger.info("Startup: %d local files changed, will upload", len(changed))
         for cp in changed:
             if self._stop_requested:
-                return
+                return pending_upload
             info = self._database.get_file(cp)
             if info and info.get("local_path") and os.path.exists(info["local_path"]):
-                # Вычисляем MD5 и обновляем БД
-                local_md5 = self._md5_file(info["local_path"])
-                self._database.set_downloaded(cp, info["local_path"], local_md5)
+                # last_sync_md5 НЕ трогаем: это история (облачная версия на
+                # момент последней сверки). Подмена его локальным MD5 выдала бы
+                # локальную правку за синхронизированную — облако откатило бы
+                # файл при следующем проходе.
+                self._database.set_status(cp, "modified")
+                pending_upload.append(cp)
             # Если файл не найден локально — пропускаем (будет обработан при старте воркеров)
 
         # Новые папки на диске — создаём записи в БД
@@ -807,7 +845,7 @@ class StartupScanThread(QThread):
             dir_count = 0
             for dpath in new_dirs:
                 if self._stop_requested:
-                    return
+                    return pending_upload
                 rel = dpath[len(cache_dir_norm):].lstrip("/")
                 cloud_path = "/" + rel
                 name = cloud_path.rstrip("/").split("/")[-1]
@@ -832,7 +870,7 @@ class StartupScanThread(QThread):
             logger.info("Startup: %d new local files detected", new_count)
         for fpath in new_files:
             if self._stop_requested:
-                return
+                return pending_upload
             rel = fpath[len(cache_dir_norm):].lstrip("/")
             cloud_path = "/" + rel
             existing = self._database.get_file(cloud_path)
@@ -843,34 +881,48 @@ class StartupScanThread(QThread):
                 logger.info("Startup: keeping locally modified file as is: %s",
                             cloud_path)
                 continue
-            if existing:
-                # Файл уже есть в облаке и в БД (cloud_only после
-                # «Оставить только в облаке»). Пользователь вручную
-                # скопировал файл обратно — просто отмечаем как downloaded.
+            try:
+                st = os.stat(fpath)
+                size = st.st_size
+                modified = datetime.fromtimestamp(
+                    st.st_mtime, tz=timezone.utc).isoformat()
                 local_md5 = self._md5_file(fpath)
-                self._database.set_downloaded(cloud_path, fpath, local_md5)
-                logger.info("Startup: restored local copy (was %s): %s",
-                            existing["status"], cloud_path)
+            except OSError:
+                size = 0
+                modified = ""
+                local_md5 = ""
+            if existing:
+                # Файл уже есть в облаке и в БД (например, cloud_only после
+                # «Оставить только в облаке»). Пользователь вручную скопировал
+                # файл обратно.
+                cloud_md5 = (existing.get("md5") or "").strip()
+                if cloud_md5 and local_md5 and cloud_md5 == local_md5:
+                    # Содержимое совпадает с облачным — связываем без передачи.
+                    self._database.set_downloaded(cloud_path, fpath,
+                                                  last_sync_md5=cloud_md5)
+                    logger.info("Startup: restored local copy (was %s): %s",
+                                existing["status"], cloud_path)
+                else:
+                    # Версии расходятся, истории нет — не выдаём локальную
+                    # копию за синхронизированную, а ставим на выгрузку.
+                    self._database.set_modified_local(cloud_path, fpath, size,
+                                                      modified, local_md5)
+                    pending_upload.append(cloud_path)
+                    logger.info("Startup: local copy without sync history "
+                                "(was %s), queued for upload: %s",
+                                existing["status"], cloud_path)
             else:
-                # Нет записи в БД — файл был удалён из облака через Delete,
-                # потом вручную восстановлен локально. Регистрируем как
-                # downloaded (с local_path), чтобы он отображался в интерфейсе.
-                try:
-                    st = os.stat(fpath)
-                    size = st.st_size
-                    modified = datetime.fromtimestamp(
-                        st.st_mtime, tz=timezone.utc).isoformat()
-                    local_md5 = self._md5_file(fpath)
-                except OSError:
-                    size = 0
-                    modified = ""
-                    local_md5 = ""
-                name = cloud_path.rstrip("/").split("/")[-1]
-                self._database.upsert_file(cloud_path, name, 'file',
-                                           size=size, modified=modified, md5=local_md5)
-                self._database.set_downloaded(cloud_path, fpath, last_sync_md5=local_md5)
-                logger.info("Startup: registered local file as downloaded (no cloud copy): %s",
-                            cloud_path)
+                # Нет записи в БД — новый локальный файл (в т.ч. вручную
+                # восстановленный после удаления из облака). Регистрируем как
+                # modified без last_sync_md5: 'downloaded' означал бы «сверено
+                # с облаком» и позволил бы удалить файл или затереть его
+                # старой облачной версией.
+                self._database.set_modified_local(cloud_path, fpath, size,
+                                                  modified, local_md5)
+                pending_upload.append(cloud_path)
+                logger.info("Startup: registered local file without sync "
+                            "history (no cloud copy): %s", cloud_path)
+        return pending_upload
 
     def _local_path(self, cloud_path: str) -> str:
         """Compute local path from cloud path, using configured cache dir."""
@@ -1132,3 +1184,35 @@ class PasteFilesThread(QThread):
                 errors.append(f"{name}: {e}")
 
         self.finished.emit(success_count, processed_cut, errors, any_copy)
+
+
+class CopyFileThread(QThread):
+    """Копирование локального файла для разрешения конфликта «Сохранить оба».
+
+    Копия делается в фоне (большие файлы не должны блокировать UI), затем
+    UI выгружает копию в облако под новым именем и скачивает исходную
+    облачную версию поверх исходного локального файла.
+    """
+
+    copied = Signal(str, str)  # dst_path, md5 копии
+    error = Signal(str)
+
+    def __init__(self, src_path: str, dst_path: str, parent=None):
+        super().__init__(parent)
+        self._src_path = src_path
+        self._dst_path = dst_path
+
+    def run(self):
+        try:
+            shutil.copy2(self._src_path, self._dst_path)
+            md5 = _md5_file(self._dst_path)
+            self.copied.emit(self._dst_path, md5)
+        except Exception as e:
+            logger.warning("CopyFileThread: %s → %s failed: %s",
+                           self._src_path, self._dst_path, e)
+            try:
+                if os.path.exists(self._dst_path):
+                    os.remove(self._dst_path)
+            except OSError:
+                pass
+            self.error.emit(str(e))

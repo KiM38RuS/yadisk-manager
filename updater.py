@@ -89,14 +89,14 @@ class UpdateInfo:
         return f"<UpdateInfo {self.version} {self.size}b>"
 
 
-def fetch_latest_release(repo: str, timeout: float = UPDATE_TIMEOUT_S,
-                         include_prerelease: bool = False):
-    """GET /releases/latest (или /releases, если include_prerelease).
+def _fetch_latest_release_result(repo: str, timeout: float = UPDATE_TIMEOUT_S,
+                                 include_prerelease: bool = False):
+    """Вернуть (данные релиза|None, текст ошибки).
 
-    Возвращает dict JSON или None (нет релизов/ошибка). При
-    include_prerelease=True выбирает самую свежую НЕ draft запись —
-    в т.ч. pre-release (обычный /releases/latest их не отдаёт).
+    Пустой текст ошибки — проверка удалась (в т.ч. «релизов ещё нет»).
     """
+    if not repo:
+        return None, ""
     if include_prerelease:
         url = RELEASES_URL.format(repo=repo)
     else:
@@ -106,43 +106,71 @@ def fetch_latest_release(repo: str, timeout: float = UPDATE_TIMEOUT_S,
             url, headers={"User-Agent": UA.format(repo=repo)}, timeout=timeout)
     except requests.RequestException as e:
         logger.info("Update check failed (network): %s", e)
-        return None
+        return None, f"Сетевая ошибка: {e}"
     if r.status_code == 404:
+        if include_prerelease:
+            logger.info("Update check: HTTP 404 from GitHub for %s", repo)
+            return None, "GitHub вернул HTTP 404"
+        # /releases/latest отдаёт 404, когда опубликованных стабильных
+        # релизов ещё нет (в проекте все релизы — pre-release).
         logger.info("Update check: no releases yet for %s", repo)
-        return None
+        return None, ""
     if r.status_code != 200:
         logger.info("Update check: HTTP %s from GitHub", r.status_code)
-        return None
+        return None, f"GitHub вернул HTTP {r.status_code}"
     try:
         data = r.json()
     except ValueError:
         logger.warning("Update check: bad JSON from GitHub")
-        return None
+        return None, "Некорректный ответ GitHub"
     if include_prerelease:
+        if not isinstance(data, list):
+            logger.warning("Update check: expected releases list from GitHub")
+            return None, "Некорректный ответ GitHub"
         # data — список; первая НЕ draft запись (GitHub сортирует по дате)
         for rel in data:
-            if rel.get("draft"):
+            if isinstance(rel, dict) and rel.get("draft"):
                 continue
-            return rel
+            return rel, ""
         logger.info("Update check: no releases for %s", repo)
-        return None
+        return None, ""
+    if not isinstance(data, dict):
+        logger.warning("Update check: expected release object from GitHub")
+        return None, "Некорректный ответ GitHub"
+    return data, ""
+
+
+def fetch_latest_release(repo: str, timeout: float = UPDATE_TIMEOUT_S,
+                         include_prerelease: bool = False):
+    """GET /releases/latest (или /releases, если include_prerelease).
+
+    Возвращает dict JSON или None (нет релизов/ошибка). При
+    include_prerelease=True выбирает самую свежую НЕ draft запись —
+    в т.ч. pre-release (обычный /releases/latest их не отдаёт).
+    """
+    data, _err = _fetch_latest_release_result(
+        repo, timeout=timeout, include_prerelease=include_prerelease)
     return data
 
 
-def find_update(repo: str, current_version: str, timeout: float = UPDATE_TIMEOUT_S,
-                include_prerelease: bool = False):
-    """Проверить релизы. Вернуть UpdateInfo или None (нет обновления/ошибка)."""
+def find_update_result(repo: str, current_version: str,
+                       timeout: float = UPDATE_TIMEOUT_S,
+                       include_prerelease: bool = False):
+    """Проверить релизы → (UpdateInfo|None, текст ошибки проверки).
+
+    Пустой текст ошибки означает успешную проверку (обновления может не быть).
+    """
     if not repo:
-        return None
-    data = fetch_latest_release(repo, timeout=timeout,
-                                include_prerelease=include_prerelease)
-    if not data:
-        return None
+        return None, ""
+    data, err = _fetch_latest_release_result(
+        repo, timeout=timeout, include_prerelease=include_prerelease)
+    if err or not data:
+        return None, err
     tag = data.get("tag_name", "")
     if not is_newer(tag, current_version):
         logger.info("Update check: latest %s — already current (%s)",
                     tag, current_version)
-        return None
+        return None, ""
     # Ищем ассет с exe (не Setup/инсталлер)
     asset = None
     for a in data.get("assets", []):
@@ -152,14 +180,23 @@ def find_update(repo: str, current_version: str, timeout: float = UPDATE_TIMEOUT
             break
     if not asset:
         logger.info("Update check: %s has no exe asset", tag)
-        return None
+        return None, ""
     return UpdateInfo(
         version=tag.lstrip("vV"),
         download_url=asset.get("browser_download_url", ""),
         size=asset.get("size", 0),
         notes=data.get("body", ""),
         repo=repo,
-    )
+    ), ""
+
+
+def find_update(repo: str, current_version: str, timeout: float = UPDATE_TIMEOUT_S,
+                include_prerelease: bool = False):
+    """Проверить релизы. Вернуть UpdateInfo или None (нет обновления/ошибка)."""
+    info, _err = find_update_result(
+        repo, current_version, timeout=timeout,
+        include_prerelease=include_prerelease)
+    return info
 
 
 # ── Скачивание ────────────────────────────────────────────
@@ -270,9 +307,10 @@ class UpdateCheckThread(QThread):
 
     def run(self):
         try:
-            info = find_update(self._repo, self._current_version,
-                               include_prerelease=self._include_prerelease)
-            self.finished.emit(info, "")
+            info, err = find_update_result(
+                self._repo, self._current_version,
+                include_prerelease=self._include_prerelease)
+            self.finished.emit(info, err)
         except Exception as e:
             logger.exception("Update check crashed")
             self.finished.emit(None, str(e))

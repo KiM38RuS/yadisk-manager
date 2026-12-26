@@ -51,6 +51,7 @@ def test_tray_show_restores_log_window(qapp):
 
     mw = _window(log_visible=False)
     mw._log_visible_before_minimize = True
+    mw.isMinimized.return_value = False
     ui.MainWindow._tray_show(mw)
 
     mw.show.assert_called_once_with()
